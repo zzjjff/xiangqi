@@ -1,8 +1,15 @@
-﻿"""Chinese Chess (Xiangqi) Engine - optimized board, move gen, fast attack check, alpha-beta search.
+"""Chinese Chess (Xiangqi) Engine - PVS + Null Move + Quiescence + Zobrist TT.
+
+Classic algorithms: Principal Variation Search, Null Move Pruning,
+Quiescence Search, Zobrist hashing transposition table, iterative deepening
+with time control, MVV-LVA move ordering, killer moves, history heuristic.
 
 Coordinate: (row, col), row 0=Red base ~ row 9=Black base, col 0~8.
 Red at bottom (rows 0-4), Black at top (rows 5-9).
 """
+
+import random
+import time
 
 RED = 0
 BLK = 1
@@ -37,6 +44,16 @@ def _flip(table):
 
 POS_TABLES_BLACK = {k: _flip(v) for k, v in POS_TABLES.items()}
 
+# ---- Zobrist hashing (O(1) incremental position key) ----
+_rng = random.Random(0xC0FFEE)
+ZOBRIST_PIECE = {}
+for _r in range(10):
+    for _c in range(9):
+        for _s in (RED, BLK):
+            for _t in PIECE_VALUE:
+                ZOBRIST_PIECE[(_r, _c, _s, _t)] = _rng.getrandbits(64)
+ZOBRIST_SIDE = _rng.getrandbits(64)
+
 def in_board(r, c):
     return 0 <= r <= 9 and 0 <= c <= 8
 
@@ -59,11 +76,13 @@ class Move:
     def __repr__(self):
         return f"{self.frm}->{self.to}"
 
+
 class Board:
     def __init__(self):
         self.board = [[None]*9 for _ in range(10)]
         self.side_to_move = RED
         self.history = []
+        self.zkey = 0
         self.setup_initial()
 
     def setup_initial(self):
@@ -78,12 +97,25 @@ class Board:
         b[7][1] = (BLK,"C"); b[7][7] = (BLK,"C")
         b[6][0]=(BLK,"P"); b[6][2]=(BLK,"P"); b[6][4]=(BLK,"P"); b[6][6]=(BLK,"P"); b[6][8]=(BLK,"P")
         self.side_to_move = RED
+        self.zkey = self._compute_zkey()
+
+    def _compute_zkey(self):
+        z = 0
+        for r in range(10):
+            for c in range(9):
+                pc = self.board[r][c]
+                if pc:
+                    z ^= ZOBRIST_PIECE[(r, c, pc[0], pc[1])]
+        if self.side_to_move == BLK:
+            z ^= ZOBRIST_SIDE
+        return z
 
     def copy(self):
         nb = Board.__new__(Board)
         nb.board = [row[:] for row in self.board]
         nb.side_to_move = self.side_to_move
         nb.history = self.history[:]
+        nb.zkey = self.zkey
         return nb
 
     def get(self, r, c):
@@ -96,6 +128,13 @@ class Board:
         move.captured = cap
         self.board[move.to[0]][move.to[1]] = pc
         self.board[move.frm[0]][move.frm[1]] = None
+        z = self.zkey
+        z ^= ZOBRIST_PIECE[(move.frm[0], move.frm[1], pc[0], pc[1])]
+        z ^= ZOBRIST_PIECE[(move.to[0], move.to[1], pc[0], pc[1])]
+        if cap:
+            z ^= ZOBRIST_PIECE[(move.to[0], move.to[1], cap[0], cap[1])]
+        z ^= ZOBRIST_SIDE
+        self.zkey = z
         self.side_to_move = opposite(self.side_to_move)
         self.history.append(move)
 
@@ -103,6 +142,13 @@ class Board:
         move = self.history.pop()
         self.board[move.frm[0]][move.frm[1]] = move.piece
         self.board[move.to[0]][move.to[1]] = move.captured
+        z = self.zkey
+        if move.captured:
+            z ^= ZOBRIST_PIECE[(move.to[0], move.to[1], move.captured[0], move.captured[1])]
+        z ^= ZOBRIST_PIECE[(move.to[0], move.to[1], move.piece[0], move.piece[1])]
+        z ^= ZOBRIST_PIECE[(move.frm[0], move.frm[1], move.piece[0], move.piece[1])]
+        z ^= ZOBRIST_SIDE
+        self.zkey = z
         self.side_to_move = opposite(self.side_to_move)
 
     def find_king(self, side):
@@ -118,9 +164,7 @@ class Board:
         return None
 
     def is_attacked(self, r, c, by_side):
-        """Fast: is square (r,c) attacked by by_side? Scan outward from target."""
         b = self.board
-        # Rook/Cannon/King along orthogonal lines
         for dr, dc in ((1,0),(-1,0),(0,1),(0,-1)):
             nr, nc = r+dr, c+dc
             first_found = False
@@ -136,7 +180,6 @@ class Board:
                             return True
                         break
                 nr += dr; nc += dc
-        # Pawn attacks
         if by_side == RED:
             for dr, dc in ((-1,0),(0,1),(0,-1)):
                 if in_board(r+dr, c+dc) and b[r+dr][c+dc] == (RED,"P"):
@@ -145,7 +188,6 @@ class Board:
             for dr, dc in ((1,0),(0,1),(0,-1)):
                 if in_board(r+dr, c+dc) and b[r+dr][c+dc] == (BLK,"P"):
                     return True
-        # Horse attacks (reverse: find horse positions that can jump to r,c)
         for dr, dc, lr, lc in (
             (-2,-1,-1,0),(-2,1,-1,0),(2,-1,1,0),(2,1,1,0),
             (-1,-2,0,-1),(1,-2,0,-1),(-1,2,0,1),(1,2,0,1)):
@@ -179,14 +221,12 @@ def _gen_piece_moves(board, r, c, piece):
     side, ptype = piece
     moves = []
     b = board.board
-
     def add(nr, nc):
         if not in_board(nr, nc):
             return
         target = b[nr][nc]
         if target is None or target[0] != side:
             moves.append(Move((r,c),(nr,nc)))
-
     if ptype == "K":
         for dr, dc in ((1,0),(-1,0),(0,1),(0,-1)):
             nr, nc = r+dr, c+dc
@@ -268,10 +308,9 @@ def generate_legal_moves(board, side):
             if pc and pc[0] == side:
                 for mv in _gen_piece_moves(board, r, c, pc):
                     board.make_move(mv)
-                    in_chk = board.is_in_check(side)
-                    face = board.kings_face()
+                    ok = (not board.is_in_check(side)) and (not board.kings_face())
                     board.undo_move()
-                    if not in_chk and not face:
+                    if ok:
                         legal.append(mv)
     return legal
 
@@ -281,7 +320,10 @@ def generate_pseudo_moves(board, side):
         for c in range(9):
             pc = board.board[r][c]
             if pc and pc[0] == side:
-                moves.extend(_gen_piece_moves(board, r, c, pc))
+                for mv in _gen_piece_moves(board, r, c, pc):
+                    mv.piece = pc
+                    mv.captured = board.board[mv.to[0]][mv.to[1]]
+                    moves.append(mv)
     return moves
 
 def evaluate(board, side):
@@ -303,96 +345,271 @@ def evaluate(board, side):
                 score -= val
     return score
 
+def _board_key(board):
+    return board.zkey
+
+class _TT:
+    __slots__ = ("key", "depth", "score", "flag", "move")
+    def __init__(self, key, depth, score, flag, move):
+        self.key = key
+        self.depth = depth
+        self.score = score
+        self.flag = flag
+        self.move = move
+
+
 
 class Searcher:
-    def __init__(self, max_depth=4):
+    """PVS + Null Move + Quiescence + Zobrist TT + time-limited iterative deepening.
+
+    Classic algorithms:
+    - Principal Variation Search: zero-window re-search for non-PV nodes
+    - Null Move Pruning: skip a turn to test if position is good enough
+    - Quiescence Search: extend through captures to avoid horizon effect
+    - Zobrist Hashing + Transposition Table: avoid re-searching seen positions
+    - MVV-LVA move ordering: Most Valuable Victim - Least Valuable Attacker
+    - Killer moves + History heuristic
+    - Iterative Deepening + time limit
+    """
+
+    INF = 999999
+    MATE = 99000
+    FLAG_EXACT = 0
+    FLAG_LOWER = 1
+    FLAG_UPPER = 2
+
+    def __init__(self, max_depth=6, max_time=2.0):
         self.max_depth = max_depth
+        self.max_time = max_time
         self.nodes = 0
-        self.best_move = None
         self.killers = {}
+        self.history_h = {}
         self.tt = {}
+        self.start_time = 0
+        self.time_up = False
 
-    def search(self, board, side):
+    def search(self, board, side, history_positions=None):
         self.nodes = 0
-        self.best_move = None
         self.killers = {}
+        self.history_h = {}
         self.tt = {}
-        best = None
-        # Iterative deepening
+        self.start_time = time.time()
+        self.time_up = False
+        best_move = None
+        best_score = -self.INF
+        reps = {board.zkey}
+        if history_positions:
+            reps.update(history_positions)
         for d in range(1, self.max_depth + 1):
-            score = self._alphabeta(board, d, -999999, 999999, side, True)
-            if self.best_move is not None:
-                best = (self.best_move, score)
-            if abs(score) > 90000:
+            score, move = self._root(board, side, d, reps)
+            if move is not None:
+                best_move, best_score = move, score
+            if self.time_up:
                 break
-        return best if best else (None, 0)
+            if abs(score) >= self.MATE:
+                break
+        return (best_move, best_score) if best_move else (None, 0)
 
-    def _key(self, board, side):
-        h = []
-        for r in range(10):
-            for c in range(9):
-                pc = board.board[r][c]
-                h.append(pc if pc is None else (pc[0], pc[1]))
-        return (tuple(h), side)
+    def _time_ok(self):
+        if self.time_up:
+            return False
+        if time.time() - self.start_time > self.max_time:
+            self.time_up = True
+            return False
+        return True
 
-    def _alphabeta(self, board, depth, alpha, beta, side, is_root):
-        self.nodes += 1
-        key = self._key(board, side) if depth >= 2 else None
-        tt_score = None
-        if key is not None and key in self.tt:
-            tt_depth, tt_score, tt_move = self.tt[key]
-            if tt_depth >= depth:
-                if is_root and tt_move is not None:
-                    self.best_move = tt_move
-                return tt_score
-
-        if board.is_in_check(side):
-            moves = generate_legal_moves(board, side)
-        else:
-            moves = generate_pseudo_moves(board, side)
-
+    def _root(self, board, side, depth, reps):
+        moves = generate_pseudo_moves(board, side)
         if not moves:
-            return -99999
-
-        if depth == 0:
-            return evaluate(board, side)
-
-        def mv_order(m):
-            cap = board.board[m.to[0]][m.to[1]]
-            base = PIECE_VALUE.get(cap[1], 0) if cap else 0
-            if m in self.killers.get(depth, []):
-                base += 500
-            return base
-        moves.sort(key=mv_order, reverse=True)
-
-        best = -999999
-        local_best = None
-        for mv in moves:
+            return -self.MATE, None
+        tt_move = None
+        entry = self.tt.get(board.zkey)
+        if entry and entry.move:
+            tt_move = entry.move
+        self._order_moves(board, moves, 0, tt_move)
+        best_move = moves[0]
+        best = -self.INF
+        alpha = -self.INF
+        beta = self.INF
+        for i, mv in enumerate(moves):
             board.make_move(mv)
-            in_chk = board.is_in_check(side)
-            face = board.kings_face()
-            if in_chk or face:
-                board.undo_move()
-                continue
-            score = -self._alphabeta(board, depth-1, -beta, -alpha, opposite(side), False)
+            if (not board.is_in_check(side)) and (not board.kings_face()):
+                if i == 0:
+                    score = -self._pvs(board, opposite(side), depth - 1, -beta, -alpha, reps)
+                else:
+                    score = -self._pvs(board, opposite(side), depth - 1, -alpha - 1, -alpha, reps)
+                    if score > alpha and self._time_ok():
+                        score = -self._pvs(board, opposite(side), depth - 1, -beta, -alpha, reps)
+            else:
+                score = -self.INF
             board.undo_move()
+            if self.time_up and i > 0:
+                break
             if score > best:
                 best = score
-                local_best = mv
-            if best > alpha:
-                alpha = best
+                best_move = mv
+                if score > alpha:
+                    alpha = score
+        self.tt[board.zkey] = _TT(board.zkey, depth, best, self.FLAG_EXACT, best_move)
+        return best, best_move
+
+    def _pvs(self, board, side, depth, alpha, beta, reps):
+        if not self._time_ok():
+            return alpha
+        if depth <= 0:
+            return self._quiesce(board, side, alpha, beta, reps)
+        self.nodes += 1
+        zkey = board.zkey
+        if zkey in reps:
+            return 0
+        alpha_orig = alpha
+        entry = self.tt.get(zkey)
+        tt_move = None
+        if entry and entry.depth >= depth:
+            if entry.flag == self.FLAG_EXACT:
+                return entry.score
+            elif entry.flag == self.FLAG_LOWER:
+                if entry.score > alpha:
+                    alpha = entry.score
+            elif entry.flag == self.FLAG_UPPER:
+                if entry.score < beta:
+                    beta = entry.score
             if alpha >= beta:
-                if mv not in self.killers.get(depth, []):
-                    kl = self.killers.setdefault(depth, [])
-                    kl.append(mv)
-                    if len(kl) > 2:
-                        kl.pop(0)
+                return entry.score
+        if entry:
+            tt_move = entry.move
+        moves = generate_pseudo_moves(board, side)
+        if not moves:
+            if board.is_in_check(side):
+                return -(self.MATE - depth)
+            return 0
+        self._order_moves(board, moves, depth, tt_move)
+        best = -self.INF
+        best_move = None
+        in_check = board.is_in_check(side)
+        if depth >= 3 and not in_check:
+            board.side_to_move = opposite(side)
+            board.zkey ^= ZOBRIST_SIDE
+            null_score = -self._pvs(board, opposite(side), depth - 3, -beta, -beta + 1, reps)
+            board.zkey ^= ZOBRIST_SIDE
+            board.side_to_move = side
+            if null_score >= beta:
+                return beta
+        reps.add(zkey)
+        for i, mv in enumerate(moves):
+            if depth == 1 and not mv.captured and not in_check and i >= 3:
+                se = evaluate(board, side)
+                if se + 300 <= alpha:
+                    continue
+            reduce = 0
+            if depth >= 3 and i >= 4 and not mv.captured and not in_check:
+                reduce = 2 if i >= 8 else 1
+            board.make_move(mv)
+            if (not board.is_in_check(side)) and (not board.kings_face()):
+                if i == 0:
+                    score = -self._pvs(board, opposite(side), depth - 1, -beta, -alpha, reps)
+                else:
+                    score = -self._pvs(board, opposite(side), depth - 1 - reduce, -alpha - 1, -alpha, reps)
+                    if score > alpha and reduce > 0 and self._time_ok():
+                        score = -self._pvs(board, opposite(side), depth - 1, -alpha - 1, -alpha, reps)
+                    if score > alpha and self._time_ok():
+                        score = -self._pvs(board, opposite(side), depth - 1, -beta, -alpha, reps)
+            else:
+                score = -self.INF
+            board.undo_move()
+            if self.time_up and i > 0:
                 break
-        if local_best is not None and key is not None:
-            self.tt[key] = (depth, best, local_best)
-        if is_root:
-            self.best_move = local_best
-        return best if local_best is not None else -99999
+            if score > best:
+                best = score
+                best_move = mv
+                if score > alpha:
+                    alpha = score
+                    if score >= beta:
+                        if not mv.captured:
+                            self._store_killer(depth, mv)
+                            self._update_history(mv, depth)
+                        reps.discard(zkey)
+                        self.tt[zkey] = _TT(zkey, depth, score, self.FLAG_LOWER, best_move)
+                        return beta
+        reps.discard(zkey)
+        if best_move:
+            flag = self.FLAG_EXACT if best > alpha_orig else self.FLAG_UPPER
+            self.tt[zkey] = _TT(zkey, depth, best, flag, best_move)
+        return best
+
+    def _quiesce(self, board, side, alpha, beta, reps, qdepth=0):
+        if qdepth >= 4:
+            return evaluate(board, side)
+        zkey = board.zkey
+        if zkey in reps:
+            return 0
+        stand_pat = evaluate(board, side)
+        if stand_pat >= beta:
+            return beta
+        if stand_pat + 900 < alpha:
+            return alpha
+        if stand_pat > alpha:
+            alpha = stand_pat
+        moves = generate_pseudo_moves(board, side)
+        caps = []
+        for m in moves:
+            if m.captured is not None:
+                caps.append((PIECE_VALUE[m.captured[1]], m))
+        caps.sort(key=lambda x: x[0], reverse=True)
+        reps.add(zkey)
+        for _, mv in caps:
+            attacker_v = PIECE_VALUE[mv.piece[1]]
+            victim_v = PIECE_VALUE[mv.captured[1]]
+            if victim_v < attacker_v:
+                board.make_move(mv)
+                defended = board.is_attacked(mv.to[0], mv.to[1], side)
+                board.undo_move()
+                if defended:
+                    continue
+            board.make_move(mv)
+            if (not board.is_in_check(side)) and (not board.kings_face()):
+                score = -self._quiesce(board, opposite(side), -beta, -alpha, reps, qdepth + 1)
+            else:
+                score = -self.INF
+            board.undo_move()
+            if score >= beta:
+                reps.discard(zkey)
+                return beta
+            if score > alpha:
+                alpha = score
+        reps.discard(zkey)
+        return alpha
+
+    def _order_moves(self, board, moves, depth, tt_move):
+        scored = []
+        killers = self.killers.get(depth, (None, None))
+        for mv in moves:
+            s = 0
+            if tt_move and mv.frm == tt_move.frm and mv.to == tt_move.to:
+                s = 99999
+            elif mv.captured:
+                s = PIECE_VALUE.get(mv.captured[1], 0) * 10 - PIECE_VALUE.get(mv.piece[1], 0) + 10000
+            elif mv == killers[0]:
+                s = 9998
+            elif mv == killers[1]:
+                s = 9997
+            else:
+                hk = (mv.frm[0], mv.frm[1], mv.to[0], mv.to[1])
+                s = self.history_h.get(hk, 0)
+            scored.append((s, mv))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        moves[:] = [mv for _, mv in scored]
+
+    def _store_killer(self, depth, move):
+        if depth not in self.killers:
+            self.killers[depth] = (None, None)
+        k0, k1 = self.killers[depth]
+        if move != k0:
+            self.killers[depth] = (move, k0)
+
+    def _update_history(self, move, depth):
+        hk = (move.frm[0], move.frm[1], move.to[0], move.to[1])
+        self.history_h[hk] = self.history_h.get(hk, 0) + depth * depth
 
 def move_to_chinese_notation(board, move, side):
     fr_r, fr_c = move.frm
